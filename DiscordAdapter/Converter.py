@@ -117,7 +117,8 @@ class DiscordConverter(BaseConverter):
         if event_name in self.MESSAGE_EVENTS:
             return "message", self._get_detail_type(raw_data)
         elif event_name == "INTERACTION_CREATE":
-            return "request", "interaction"
+            # 斜杠命令/组件交互不是审批请求，按通知分发
+            return "notice", "discord_interaction"
         elif event_name in self.NOTICE_EVENTS:
             detail = self.NOTICE_DETAIL_MAP.get(event_name, event_name.lower())
             return "notice", detail
@@ -143,9 +144,16 @@ class DiscordConverter(BaseConverter):
                 pass
         return int(time.time())
 
+    # 除 MESSAGE_CREATE 外，消息类事件 id 需带事件名前缀：
+    # 同一消息的 update/delete/reaction 事件 id 必须彼此不同且不同于 create，
+    # 否则框架按 id 去重会吞事件
+    _PREFIXED_ID_EVENTS = MESSAGE_EVENTS - {"MESSAGE_CREATE"}
+
     def _generate_id(self, raw_data: Dict, event_name: str) -> str:
         msg_id = raw_data.get("id") or raw_data.get("message_id")
         if msg_id:
+            if event_name in self._PREFIXED_ID_EVENTS:
+                return f"{event_name}:{msg_id}"
             return str(msg_id)
         return f"{event_name}_{int(time.time() * 1000)}"
 

@@ -146,7 +146,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.4.1"
+__version__ = "4.4.3"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -341,10 +341,15 @@ class DiscordAdapter(BaseAdapter):
             if r.get("status") != "ok":
                 return r
             g = r.get("data") or {}
+            member_count = g.get("approximate_member_count", 0)
             r["data"] = {
+                "guild_id": str(g.get("id", guild_id)),
+                "guild_name": g.get("name", ""),
+                "guild_member_count": member_count,
+                # 旧字段保留，避免破坏已有调用方
                 "group_id": str(g.get("id", guild_id)),
                 "group_name": g.get("name", ""),
-                "group_member_count": g.get("approximate_member_count", 0),
+                "group_member_count": member_count,
             }
             return r
 
@@ -356,13 +361,22 @@ class DiscordAdapter(BaseAdapter):
                 return r
             items = r.get("data") or []
             r["data"] = [
-                {"group_id": str(g.get("id", "")), "group_name": g.get("name", "")}
+                {
+                    "guild_id": str(g.get("id", "")),
+                    "guild_name": g.get("name", ""),
+                    # 旧字段保留，避免破坏已有调用方
+                    "group_id": str(g.get("id", "")),
+                    "group_name": g.get("name", ""),
+                }
                 for g in items
                 if isinstance(g, dict)
             ]
             return r
 
-        async def get_channel_info(self, channel_id: str) -> dict:
+        async def get_channel_info(self, guild_id: Optional[str] = None, channel_id: Optional[str] = None) -> dict:
+            # 兼容旧签名 get_channel_info(channel_id)：只传一个位置参数时视为 channel_id
+            if channel_id is None:
+                guild_id, channel_id = None, guild_id
             r = await self._adapter.call_api(
                 f"/channels/{channel_id}", _account_id=self._account_id
             )
@@ -376,7 +390,7 @@ class DiscordAdapter(BaseAdapter):
             }
             return r
 
-        async def get_channel_list(self, guild_id: str) -> dict:
+        async def get_channel_list(self, guild_id: str, *, joined_only: bool = False) -> dict:
             r = await self._adapter.call_api(
                 f"/guilds/{guild_id}/channels", _account_id=self._account_id
             )
@@ -414,6 +428,21 @@ class DiscordAdapter(BaseAdapter):
                 f"/users/@me/guilds/{guild_id}", _account_id=self._account_id,
                 method="DELETE",
             )
+
+        async def get_guild_member_list(self, guild_id: str) -> dict:
+            return self._adapter.make_error(retcode=10002, message="Discord 暂不支持获取频道成员列表")
+
+        async def set_guild_name(self, guild_id: str, guild_name: str) -> dict:
+            return self._adapter.make_error(retcode=10002, message="Discord 暂不支持修改频道名称")
+
+        async def get_channel_member_info(self, guild_id: str, channel_id: str, user_id: str) -> dict:
+            return self._adapter.make_error(retcode=10002, message="Discord 暂不支持获取频道成员信息")
+
+        async def get_channel_member_list(self, guild_id: str, channel_id: str) -> dict:
+            return self._adapter.make_error(retcode=10002, message="Discord 暂不支持获取频道成员列表")
+
+        async def leave_channel(self, guild_id: str, channel_id: str) -> dict:
+            return self._adapter.make_error(retcode=10002, message="Discord 暂不支持退出频道")
 
         async def get_status(self) -> dict:
             ad = self._adapter
@@ -841,7 +870,7 @@ class DiscordAdapter(BaseAdapter):
         """按消息登记表撤回消息（Discord 需要 channel_id + message_id）"""
         channel_id = self._message_targets.get(message_id)
         if not channel_id:
-            return self.make_error(retcode=34001, message=f"未找到消息 {message_id} 的目标上下文，无法撤回")
+            return self.make_error(retcode=10003, message=f"未找到消息 {message_id} 的目标上下文，无法撤回")
         return await self.call_api(
             f"/channels/{channel_id}/messages/{message_id}",
             _account_id=account_id, method="DELETE",
@@ -855,7 +884,9 @@ class DiscordAdapter(BaseAdapter):
         _json: Optional[dict] = None,
         **params,
     ):
-        account_name, account = self._resolve_account(_account_id)
+                # 标准字段 account_id 与旧名 _account_id 双兼容（ApiDSL.Using 传标准名）
+        account_id = params.pop("account_id", None) or _account_id
+        account_name, account = self._resolve_account(account_id)
         url = f"{API_BASE}{endpoint}"
         headers = {"Authorization": f"Bot {account.token}"}
 
@@ -895,7 +926,7 @@ class DiscordAdapter(BaseAdapter):
 
             result = self.make_response(
                 status="ok" if is_ok else "failed",
-                retcode=0 if is_ok else 34000,
+                retcode=0 if is_ok else 34100,
                 data=raw_response if is_ok else None,
                 message_id=message_id,
                 message=error_msg,
@@ -1128,7 +1159,7 @@ class DiscordAdapter(BaseAdapter):
 
             result = self.make_response(
                 status="ok" if is_ok else "failed",
-                retcode=0 if is_ok else 34000,
+                retcode=0 if is_ok else 34100,
                 data=raw_response if is_ok else None,
                 message_id=message_id,
                 message=error_msg,
@@ -1476,6 +1507,7 @@ class DiscordAdapter(BaseAdapter):
                     or onebot_event.get("user_id", "")
                 )
                 self._store_event_msg_id(onebot_event, channel_id)
+            onebot_event["self"]["account_id"] = account_name
             from ErisPulse.Core import adapter as adapter_mgr
 
             await adapter_mgr.emit(onebot_event)
