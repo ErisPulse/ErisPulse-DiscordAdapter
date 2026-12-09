@@ -146,7 +146,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.4.3"
+__version__ = "4.4.4"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -319,6 +319,10 @@ class DiscordAdapter(BaseAdapter):
             return r
 
         async def get_user_info(self, user_id: str) -> dict:
+            """获取用户信息；Discord 不提供备注，user_remark 固定为空字符串。
+            :param user_id: [str] 用户 ID。
+            :return: [dict] 标准 API 响应，失败响应原样返回。
+            """
             r = await self._adapter.call_api(
                 f"/users/{user_id}", _account_id=self._account_id
             )
@@ -329,6 +333,7 @@ class DiscordAdapter(BaseAdapter):
                 "user_id": str(u.get("id", user_id)),
                 "user_name": u.get("username", ""),
                 "user_displayname": u.get("global_name") or u.get("username", ""),
+                "user_remark": "",
                 "bot": bool(u.get("bot", False)),
             }
             return r
