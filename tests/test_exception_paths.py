@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
-from ErisPulse.Core.Bases.websocket import WSMessage
 
 from DiscordAdapter.Core import DiscordAdapter
 from DiscordAdapter.Converter import DiscordConverter
