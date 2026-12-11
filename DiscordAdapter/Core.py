@@ -147,7 +147,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.4.8"
+__version__ = "4.4.9"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -303,7 +303,7 @@ register_event_mixin("discord", DiscordEventMixin)
 class DiscordAdapter(BaseAdapter):
     """Discord 适配器，支持多账户 Gateway WebSocket + REST API"""
 
-    min_sdk_version = "2.7.1"
+    min_sdk_version = "2.12.1"
 
     AccountConfigClass = DiscordAccountConfig
 
