@@ -146,7 +146,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.4.5"
+__version__ = "4.4.6"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -303,6 +303,34 @@ class DiscordAdapter(BaseAdapter):
     """Discord 适配器，支持多账户 Gateway WebSocket + REST API"""
 
     AccountConfigClass = DiscordAccountConfig
+
+    # ==================== 连接与请求行为参数（集中定义） ====================
+    # 指数退避上限（秒）：_reconnect_delay 的基数封顶值（基数为 default_retry_interval）
+    RECONNECT_MAX_DELAY = 60.0
+    # 退避抖动比例：_reconnect_delay 在基数上叠加 [0, 基数*比例) 的随机量
+    RECONNECT_JITTER_RATIO = 0.3
+    # 连续失败阈值：_connect_account 达到该次数后转入冷却等待
+    RECONNECT_COOLDOWN_AFTER = 8
+    # 冷却时长（秒）：_reconnect_delay 达阈值时返回；冷却结束后计数归零重新试探
+    RECONNECT_COOLDOWN_DELAY = 300.0
+    # 会话稳定阈值（秒）：_connect_account 会话持续超过该值后重置退避计数
+    STABLE_SESSION_SECONDS = 60.0
+    # HELLO 等待超时（秒）：_wait_hello；超时抛 ConnectionError 进入退避重连
+    HELLO_WAIT_TIMEOUT = 10.0
+    # 接收空闲超时（秒）：_listen；期间无任何数据判定半开连接并触发重连
+    RECV_IDLE_TIMEOUT = 90.0
+    # 429 重试次数上限：call_api / _send_with_attachments
+    RATE_LIMIT_MAX_RETRIES = 3
+    # 429 单次等待上限（秒）：retry_after / Retry-After 的钳制值
+    RATE_LIMIT_MAX_WAIT = 60.0
+    # 429 默认等待（秒）：响应未提供 retry_after / Retry-After 时的兜底值
+    RATE_LIMIT_DEFAULT_WAIT = 1.0
+    # 附件上传请求超时（秒）：_send_with_attachments
+    UPLOAD_TIMEOUT = 300.0
+    # REST 请求超时（秒）：call_api
+    default_timeout = 30
+    # 重连退避基数（秒）：_reconnect_delay
+    default_retry_interval = 5
 
     # ==================== Api DSL ====================
 
@@ -696,8 +724,6 @@ class DiscordAdapter(BaseAdapter):
         self._dm_channels: Dict[str, str] = {}
         self._message_targets: Dict[str, str] = {}
         self._running = False
-        self.default_timeout = 30
-        self.default_retry_interval = 5
         self._register_i18n()
         self._check_framework_version()
         self._get_logger().info(f"DiscordAdapter v{__version__} 已加载")
@@ -755,6 +781,7 @@ class DiscordAdapter(BaseAdapter):
             "discord.api_request": "账户 {name} API {method} {endpoint} → {status}",
             "discord.api_call_failed": "账户 {name} 调用 Discord API 失败: {error}",
             "discord.api_error": "API调用失败: {error}",
+            "discord.rate_limited": "账户 {name} API 限流(429)，{seconds}秒后重试（第 {attempt} 次）",
             "discord.dm_create_failed": "创建 DM 频道失败，回退到原始 ID: {id}",
             "discord.upload_failed": "账户 {name} 上传附件失败: {error}",
             "discord.upload_error": "附件上传失败: {error}",
@@ -763,6 +790,8 @@ class DiscordAdapter(BaseAdapter):
             "discord.gateway_url_failed": "获取 Gateway URL 失败: {message}",
             "discord.ws_connected": "账户 {name} Gateway WebSocket 已连接",
             "discord.no_hello": "未收到 HELLO 消息",
+            "discord.hello_timeout": "等待 HELLO 消息超时（{seconds}秒）",
+            "discord.recv_idle_timeout": "账户 {name} {seconds}秒内未收到任何数据，判定连接半开，触发重连",
             "discord.hello_mismatch": "期望 HELLO(op=10)，收到 op={op}",
             "discord.reconnect_wait": "账户 {name} {seconds}秒后重连...",
             "discord.connect_error": "账户 {name} 连接异常: {error}",
@@ -794,6 +823,7 @@ class DiscordAdapter(BaseAdapter):
             "discord.api_request": "Account {name} API {method} {endpoint} → {status}",
             "discord.api_call_failed": "Account {name} Discord API call failed: {error}",
             "discord.api_error": "API call failed: {error}",
+            "discord.rate_limited": "Account {name} API rate limited (429), retrying in {seconds}s (attempt {attempt})",
             "discord.dm_create_failed": "Failed to create DM channel, falling back to original ID: {id}",
             "discord.upload_failed": "Account {name} upload attachment failed: {error}",
             "discord.upload_error": "Attachment upload failed: {error}",
@@ -802,6 +832,8 @@ class DiscordAdapter(BaseAdapter):
             "discord.gateway_url_failed": "Failed to get Gateway URL: {message}",
             "discord.ws_connected": "Account {name} Gateway WebSocket connected",
             "discord.no_hello": "Did not receive HELLO message",
+            "discord.hello_timeout": "Timed out waiting for HELLO message ({seconds}s)",
+            "discord.recv_idle_timeout": "Account {name} received no data for {seconds}s, treating connection as half-open, reconnecting",
             "discord.hello_mismatch": "Expected HELLO (op=10), got op={op}",
             "discord.reconnect_wait": "Account {name} reconnecting in {seconds}s...",
             "discord.connect_error": "Account {name} connection error: {error}",
@@ -896,6 +928,32 @@ class DiscordAdapter(BaseAdapter):
             _account_id=account_id, method="DELETE",
         )
 
+    def _rate_limit_wait(self, resp, raw_response) -> float:
+        """解析 429 响应的退避等待秒数
+
+        优先读响应体 ``retry_after``（秒），其次读 ``Retry-After`` 响应头（秒）；
+        均缺失或非法时用 ``RATE_LIMIT_DEFAULT_WAIT``，结果钳制到
+        ``[0, RATE_LIMIT_MAX_WAIT]``。
+
+        :param resp: HTTP 响应对象（提供 headers）
+        :param raw_response: 解析后的响应体（可能非 dict）
+        :return: [float] 等待秒数
+        """
+        wait = None
+        if isinstance(raw_response, dict):
+            try:
+                wait = float(raw_response.get("retry_after"))
+            except (TypeError, ValueError):
+                wait = None
+        if wait is None:
+            try:
+                wait = float(resp.headers.get("Retry-After"))
+            except (TypeError, ValueError, AttributeError):
+                wait = None
+        if wait is None or wait < 0:
+            wait = self.RATE_LIMIT_DEFAULT_WAIT
+        return min(wait, self.RATE_LIMIT_MAX_WAIT)
+
     async def call_api(
         self,
         endpoint: str,
@@ -909,6 +967,9 @@ class DiscordAdapter(BaseAdapter):
 
         不支持的标准动作返回 retcode=10002；Discord REST 的真实失败透传
         retcode=34100（原始响应保留在 discord_raw）。
+        HTTP 429 按 retry_after / Retry-After 退避重试，最多
+        ``RATE_LIMIT_MAX_RETRIES`` 次，单次等待封顶 ``RATE_LIMIT_MAX_WAIT``；
+        重试耗尽后按普通失败透传。请求超时使用 ``default_timeout``。
 
         :param endpoint: 平台端点（如 /channels/{id}/messages）或标准动作名
         :param _account_id: 账户标识（旧参数名，与 params 内 account_id 双兼容）
@@ -932,25 +993,39 @@ class DiscordAdapter(BaseAdapter):
         method = method.upper()
 
         try:
-            if method == "GET":
-                resp = await client.get(url, headers=headers, params=params)
-            elif method == "DELETE":
-                resp = await client.delete(url, headers=headers)
-            elif method == "PATCH":
-                body = _json if _json is not None else params
-                resp = await client.patch(url, headers=headers, json=body)
-            elif method == "PUT":
-                body = _json if _json is not None else params
-                resp = await client.put(url, headers=headers, json=body)
-            else:
-                body = _json if _json is not None else params
-                resp = await client.post(url, headers=headers, json=body)
+            for attempt in range(self.RATE_LIMIT_MAX_RETRIES + 1):
+                if method == "GET":
+                    resp = await client.get(url, headers=headers, params=params, timeout=self.default_timeout)
+                elif method == "DELETE":
+                    resp = await client.delete(url, headers=headers, timeout=self.default_timeout)
+                elif method == "PATCH":
+                    body = _json if _json is not None else params
+                    resp = await client.patch(url, headers=headers, json=body, timeout=self.default_timeout)
+                elif method == "PUT":
+                    body = _json if _json is not None else params
+                    resp = await client.put(url, headers=headers, json=body, timeout=self.default_timeout)
+                else:
+                    body = _json if _json is not None else params
+                    resp = await client.post(url, headers=headers, json=body, timeout=self.default_timeout)
 
-            status = resp.status
-            try:
-                raw_response = await resp.json()
-            except Exception:
-                raw_response = {}
+                status = resp.status
+                try:
+                    raw_response = await resp.json()
+                except Exception:
+                    raw_response = {}
+
+                if status == 429 and attempt < self.RATE_LIMIT_MAX_RETRIES:
+                    wait = self._rate_limit_wait(resp, raw_response)
+                    self.logger.warning(
+                        i18n.t(
+                            "discord.rate_limited",
+                            name=account_name, seconds=wait, attempt=attempt + 1,
+                            default="账户 {name} API 限流(429)，{seconds}秒后重试（第 {attempt} 次）",
+                        )
+                    )
+                    await asyncio.sleep(wait)
+                    continue
+                break
 
             self.logger.debug(i18n.t("discord.api_request", name=account_name, method=method, endpoint=endpoint, status=status, default="账户 {name} API {method} {endpoint} → {status}"))
 
@@ -1158,7 +1233,11 @@ class DiscordAdapter(BaseAdapter):
     async def _send_with_attachments(
         self, account_id: str, channel_id: str, payload: dict, files: list
     ):
-        """通过 multipart/form-data 上传附件并发送消息"""
+        """通过 multipart/form-data 上传附件并发送消息
+
+        请求超时使用 ``UPLOAD_TIMEOUT``；HTTP 429 按 retry_after / Retry-After
+        退避重试，最多 ``RATE_LIMIT_MAX_RETRIES`` 次。
+        """
         import aiohttp
 
         account_name, account = self._resolve_account(account_id)
@@ -1180,12 +1259,25 @@ class DiscordAdapter(BaseAdapter):
             )
 
         try:
-            resp = await client.post(url, headers=headers, data=form)
-            status = resp.status
-            try:
-                raw_response = await resp.json()
-            except Exception:
-                raw_response = {}
+            for attempt in range(self.RATE_LIMIT_MAX_RETRIES + 1):
+                resp = await client.post(url, headers=headers, data=form, timeout=self.UPLOAD_TIMEOUT)
+                status = resp.status
+                try:
+                    raw_response = await resp.json()
+                except Exception:
+                    raw_response = {}
+                if status == 429 and attempt < self.RATE_LIMIT_MAX_RETRIES:
+                    wait = self._rate_limit_wait(resp, raw_response)
+                    self.logger.warning(
+                        i18n.t(
+                            "discord.rate_limited",
+                            name=account_name, seconds=wait, attempt=attempt + 1,
+                            default="账户 {name} API 限流(429)，{seconds}秒后重试（第 {attempt} 次）",
+                        )
+                    )
+                    await asyncio.sleep(wait)
+                    continue
+                break
 
             is_ok = 200 <= status < 300
             message_id = ""
@@ -1250,11 +1342,35 @@ class DiscordAdapter(BaseAdapter):
         )
 
     async def _connect_account(self, account_name: str):
-        """单个账户的 Gateway 连接主循环"""
+        """单个账户的 Gateway 连接主循环（HELLO 显式超时 + 指数退避重连）
+
+        重连等待随连续失败/短会话次数指数增长（基数 ``default_retry_interval``，
+        封顶 ``RECONNECT_MAX_DELAY`` 并叠加抖动）；达到 ``RECONNECT_COOLDOWN_AFTER``
+        次后等待 ``RECONNECT_COOLDOWN_DELAY`` 冷却，随后计数归零重新试探，不永久停止。
+        会话持续超过 ``STABLE_SESSION_SECONDS`` 时重置计数。重连前显式关闭旧连接。
+
+        :param account_name: [str] 账户名。
+        :return: [None] 无返回值；``self._running`` 为 False 时退出循环。
+        """
         account = self.accounts[account_name]
         state = self._runtime_state.get(account_name, {})
+        loop = asyncio.get_running_loop()
+        failures = 0
 
         while self._running:
+            # 重连前显式关闭旧 websocket，避免半开连接残留
+            await self._close_state_ws(state)
+            if failures > 0:
+                delay = self._reconnect_delay(failures)
+                self.logger.info(
+                    i18n.t("discord.reconnect_wait", name=account_name, seconds=f"{delay:.1f}", default="账户 {name} {seconds}秒后重连...")
+                )
+                await asyncio.sleep(delay)
+                if failures >= self.RECONNECT_COOLDOWN_AFTER:
+                    # 冷却结束：计数归零，从最短退避重新试探（不永久停止重连）
+                    failures = 0
+
+            session_start = loop.time()
             try:
                 # 获取 Gateway URL
                 gw = await self.call_api("/gateway/bot", _account_id=account_name)
@@ -1276,20 +1392,8 @@ class DiscordAdapter(BaseAdapter):
                 self._runtime_state[account_name] = state
                 self.logger.info(i18n.t("discord.ws_connected", name=account_name, default="账户 {name} Gateway WebSocket 已连接"))
 
-                # 接收 HELLO
-                msg = await ws.receive()
-                if msg.type != WSMessage.TEXT:
-                    raise ConnectionError(i18n.t("discord.no_hello", default="未收到 HELLO 消息"))
-
-                hello = json.loads(msg.data)
-                if hello.get("op") != OP_HELLO:
-                    raise ConnectionError(
-                        i18n.t("discord.hello_mismatch", op=hello.get('op'), default="期望 HELLO(op=10)，收到 op={op}")
-                    )
-
-                heartbeat_interval = (
-                    hello.get("d", {}).get("heartbeat_interval", 41250) / 1000.0
-                )
+                # 接收 HELLO（显式超时）
+                heartbeat_interval = await self._wait_hello(account_name, ws)
 
                 # IDENTIFY 或 RESUME
                 if state.get("session_id"):
@@ -1306,22 +1410,8 @@ class DiscordAdapter(BaseAdapter):
                 # 监听事件
                 await self._listen(account_name)
 
-                # 连接结束，取消心跳
-                ht = state.get("heartbeat_task")
-                if ht and not ht.done():
-                    ht.cancel()
-                    try:
-                        await ht
-                    except asyncio.CancelledError:
-                        pass
-
                 if not self._running:
                     return
-
-                self.logger.info(
-                    i18n.t("discord.reconnect_wait", name=account_name, seconds=self.default_retry_interval, default="账户 {name} {seconds}秒后重连...")
-                )
-                await asyncio.sleep(self.default_retry_interval)
 
             except asyncio.CancelledError:
                 raise
@@ -1330,9 +1420,89 @@ class DiscordAdapter(BaseAdapter):
                     i18n.t("discord.connect_error", name=account_name, error=str(e), default="账户 {name} 连接异常: {error}"),
                     exc_info=True,
                 )
+                failures += 1
                 if not self._running:
                     return
-                await asyncio.sleep(self.default_retry_interval)
+                continue
+            finally:
+                # 会话结束（正常/异常/退出）统一取消心跳并关闭连接
+                await self._cancel_heartbeat(state)
+                await self._close_state_ws(state)
+
+            if loop.time() - session_start >= self.STABLE_SESSION_SECONDS:
+                failures = 0
+            else:
+                failures += 1
+
+    def _reconnect_delay(self, attempt: int) -> float:
+        """计算第 attempt 次重连前的等待时长（指数退避 + 抖动 + 冷却）
+
+        :param attempt: [int] 连续失败/短会话次数，从 1 开始计数。
+        :return: [float] 等待秒数；达到 ``RECONNECT_COOLDOWN_AFTER`` 时返回冷却时长。
+        """
+        if attempt >= self.RECONNECT_COOLDOWN_AFTER:
+            return self.RECONNECT_COOLDOWN_DELAY
+        base = min(
+            self.default_retry_interval * (2 ** (attempt - 1)),
+            self.RECONNECT_MAX_DELAY,
+        )
+        return base + random.uniform(0, base * self.RECONNECT_JITTER_RATIO)
+
+    @staticmethod
+    async def _close_state_ws(state: dict) -> None:
+        """关闭并置空账户状态中的 websocket（不存在或已关闭时无操作）
+
+        :param state: [dict] 账户运行时状态。
+        :return: [None] 无返回值。
+        """
+        ws = state.get("ws")
+        state["ws"] = None
+        if ws is not None and not (hasattr(ws, "closed") and ws.closed):
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    async def _cancel_heartbeat(state: dict) -> None:
+        """取消账户心跳任务并置空（不存在或已结束时仅置空）
+
+        :param state: [dict] 账户运行时状态。
+        :return: [None] 无返回值。
+        """
+        ht = state.get("heartbeat_task")
+        state["heartbeat_task"] = None
+        if ht and not ht.done():
+            ht.cancel()
+            try:
+                await ht
+            except asyncio.CancelledError:
+                pass
+
+    async def _wait_hello(self, account_name: str, ws) -> float:
+        """等待 HELLO(op=10) 并返回心跳间隔秒数
+
+        :param account_name: [str] 账户名（日志用）。
+        :param ws: [Any] 新建的 websocket 连接。
+        :return: [float] 心跳间隔秒数（HELLO 未携带时用 41.25）。
+        :raises ConnectionError: 等待超时（``HELLO_WAIT_TIMEOUT``）、非文本帧或 op 非 HELLO。
+        """
+        try:
+            msg = await asyncio.wait_for(ws.receive(), timeout=self.HELLO_WAIT_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise ConnectionError(
+                i18n.t("discord.hello_timeout", seconds=self.HELLO_WAIT_TIMEOUT, default="等待 HELLO 消息超时（{seconds}秒）")
+            )
+        if msg.type != WSMessage.TEXT:
+            raise ConnectionError(i18n.t("discord.no_hello", default="未收到 HELLO 消息"))
+
+        hello = json.loads(msg.data)
+        if hello.get("op") != OP_HELLO:
+            raise ConnectionError(
+                i18n.t("discord.hello_mismatch", op=hello.get('op'), default="期望 HELLO(op=10)，收到 op={op}")
+            )
+
+        return hello.get("d", {}).get("heartbeat_interval", 41250) / 1000.0
 
     async def _identify(self, account_name: str, account: DiscordAccountConfig):
         state = self._runtime_state[account_name]
@@ -1411,6 +1581,13 @@ class DiscordAdapter(BaseAdapter):
                 return
 
     async def _listen(self, account_name: str):
+        """监听 Gateway 事件（接收空闲超时判定半开连接）
+
+        超过 ``RECV_IDLE_TIMEOUT`` 无任何数据时返回，由连接循环按退避重连。
+
+        :param account_name: [str] 账户名。
+        :return: [None] 无返回值；连接关闭、出错或判定半开时返回。
+        """
         state = self._runtime_state.get(account_name, {})
         ws = state.get("ws")
         if not ws:
@@ -1418,7 +1595,13 @@ class DiscordAdapter(BaseAdapter):
 
         try:
             while self._running:
-                msg = await ws.receive()
+                try:
+                    msg = await asyncio.wait_for(ws.receive(), timeout=self.RECV_IDLE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    self.logger.warning(
+                        i18n.t("discord.recv_idle_timeout", name=account_name, seconds=self.RECV_IDLE_TIMEOUT, default="账户 {name} {seconds}秒内未收到任何数据，判定连接半开，触发重连")
+                    )
+                    break
                 if msg.type == WSMessage.TEXT:
                     await self._handle_gateway_message(account_name, msg.data)
                 elif msg.type == WSMessage.BINARY:
