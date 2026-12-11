@@ -303,6 +303,8 @@ register_event_mixin("discord", DiscordEventMixin)
 class DiscordAdapter(BaseAdapter):
     """Discord 适配器，支持多账户 Gateway WebSocket + REST API"""
 
+    min_sdk_version = "2.7.1"
+
     AccountConfigClass = DiscordAccountConfig
 
     # ==================== 连接与请求行为参数（集中定义） ====================
