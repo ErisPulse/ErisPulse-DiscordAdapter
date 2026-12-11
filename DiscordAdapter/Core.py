@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import random
 from dataclasses import dataclass, field
@@ -146,7 +147,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.4.6"
+__version__ = "4.4.7"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -319,6 +320,8 @@ class DiscordAdapter(BaseAdapter):
     HELLO_WAIT_TIMEOUT = 10.0
     # 接收空闲超时（秒）：_listen；期间无任何数据判定半开连接并触发重连
     RECV_IDLE_TIMEOUT = 90.0
+    # 无效会话关闭前等待（秒）：_handle_gateway_message OP_INVALID_SESSION 分支
+    INVALID_SESSION_CLOSE_DELAY = 2.0
     # 429 重试次数上限：call_api / _send_with_attachments
     RATE_LIMIT_MAX_RETRIES = 3
     # 429 单次等待上限（秒）：retry_after / Retry-After 的钳制值
@@ -745,7 +748,9 @@ class DiscordAdapter(BaseAdapter):
             from importlib.metadata import version as _pkg_version
 
             raw = _pkg_version("ErisPulse")
-        except Exception:
+        except Exception as e:
+            # 框架版本不可读（源码运行/未安装元数据）时跳过检测
+            self._get_logger().debug(f"框架版本检测跳过(无法读取版本): {e}")
             return
         try:
             if self._parse_version(raw) < MIN_FRAMEWORK_VERSION:
@@ -755,8 +760,9 @@ class DiscordAdapter(BaseAdapter):
                     "（BaseConverter / Api DSL / spawn_background 等特性），"
                     "部分功能可能不可用，建议升级框架"
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            # 版本号解析失败不阻断加载
+            self._get_logger().debug(f"框架版本解析失败(跳过比较): {raw!r}: {e}")
 
     def _register_i18n(self):
         """注册配置字段与日志消息的 i18n 翻译"""
@@ -770,8 +776,9 @@ class DiscordAdapter(BaseAdapter):
                 "discord.group.basic": "Basic",
                 "discord.group.advanced": "Advanced",
             }, domain="discord")
-        except Exception:
-            pass
+        except Exception as e:
+            # 配置字段 i18n 注册失败时面板文案走兜底（软降级）
+            self._get_logger().debug(f"配置字段 i18n 注册失败(使用兜底文案): {e}")
 
         zh_CN = {
             "discord.no_config_create_default": "未找到配置文件，创建默认账户配置",
@@ -860,8 +867,9 @@ class DiscordAdapter(BaseAdapter):
         try:
             i18n.register("zh-CN", zh_CN, domain="discord")
             i18n.register("en", en, domain="discord")
-        except Exception:
-            pass
+        except Exception as e:
+            # i18n 注册失败时文案走 i18n.t 的 default 兜底（软降级）
+            self._get_logger().debug(f"i18n zh-CN/en 注册失败(使用兜底文案): {e}")
 
     def _get_config_key(self) -> str:
         return "DiscordAdapter"
@@ -1450,7 +1458,7 @@ class DiscordAdapter(BaseAdapter):
 
     @staticmethod
     async def _close_state_ws(state: dict) -> None:
-        """关闭并置空账户状态中的 websocket（不存在或已关闭时无操作）
+        """关闭并置空账户状态中的 websocket（不存在或已关闭时无操作）；关闭失败记 debug 不抛出
 
         :param state: [dict] 账户运行时状态。
         :return: [None] 无返回值。
@@ -1460,8 +1468,9 @@ class DiscordAdapter(BaseAdapter):
         if ws is not None and not (hasattr(ws, "closed") and ws.closed):
             try:
                 await ws.close()
-            except Exception:
-                pass
+            except Exception as e:
+                # 关闭失败不阻塞清理（best-effort），引用已置空
+                logging.getLogger(__name__).debug(f"关闭账户 WebSocket 失败(忽略): {e}")
 
     @staticmethod
     async def _cancel_heartbeat(state: dict) -> None:
@@ -1477,7 +1486,8 @@ class DiscordAdapter(BaseAdapter):
             try:
                 await ht
             except asyncio.CancelledError:
-                pass
+                # 等待被取消任务结束属清理路径，debug 留痕
+                logging.getLogger(__name__).debug("心跳任务取消回收完成")
 
     async def _wait_hello(self, account_name: str, ws) -> float:
         """等待 HELLO(op=10) 并返回心跳间隔秒数
@@ -1570,8 +1580,9 @@ class DiscordAdapter(BaseAdapter):
                     if ws and not (hasattr(ws, "closed") and ws.closed):
                         try:
                             await ws.close()
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            # 半开连接关闭失败不阻塞重连流程
+                            self.logger.debug(f"账户 {account_name} 心跳未确认后关闭连接失败(忽略): {e}")
                     return
 
             except asyncio.CancelledError:
@@ -1621,8 +1632,9 @@ class DiscordAdapter(BaseAdapter):
             try:
                 bot_id = state.get("bot_id", "")
                 await self.emit_meta("disconnect", bot_id)
-            except Exception:
-                pass
+            except Exception as e:
+                # 监听退出时 disconnect meta 事件发送失败不阻塞清理
+                self.logger.debug(f"账户 {account_name} 发送 disconnect meta 失败(忽略): {e}")
 
     async def _handle_gateway_message(self, account_name: str, raw_data: str):
         state = self._runtime_state.get(account_name, {})
@@ -1669,8 +1681,9 @@ class DiscordAdapter(BaseAdapter):
             if ws and not (hasattr(ws, "closed") and ws.closed):
                 try:
                     await ws.close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    # 服务器要求重连时关闭失败不阻塞重连流程
+                    self.logger.debug(f"账户 {account_name} 重连前关闭连接失败(忽略): {e}")
 
         elif op == OP_INVALID_SESSION:
             resumable = data.get("d")
@@ -1680,10 +1693,11 @@ class DiscordAdapter(BaseAdapter):
                 state["seq"] = None
             if ws and not (hasattr(ws, "closed") and ws.closed):
                 try:
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(self.INVALID_SESSION_CLOSE_DELAY)
                     await ws.close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    # 无效会话关闭失败不阻塞重连流程
+                    self.logger.debug(f"账户 {account_name} 无效会话关闭连接失败(忽略): {e}")
 
         else:
             self.logger.debug(i18n.t("discord.unknown_op", name=account_name, op=op, default="账户 {name} 收到未知 op={op}"))
@@ -1765,8 +1779,9 @@ class DiscordAdapter(BaseAdapter):
 
             try:
                 await self.emit_meta("disconnect", bot_id)
-            except Exception:
-                pass
+            except Exception as e:
+                # 关闭期 disconnect meta 事件发送失败不阻塞清理
+                self.logger.debug(f"账户 {account_name} 关闭时发送 disconnect meta 失败(忽略): {e}")
 
         self._runtime_state.clear()
         self._converters.clear()
@@ -1774,7 +1789,8 @@ class DiscordAdapter(BaseAdapter):
 
         try:
             unregister_platform_event_methods("discord")
-        except Exception:
-            pass
+        except Exception as e:
+            # 关闭期平台事件方法注销属 best-effort 清理
+            self.logger.debug(f"注销平台事件方法失败(忽略): {e}")
 
         self.logger.info(i18n.t("discord.adapter_shutdown", default="Discord适配器已关闭"))

@@ -1,4 +1,5 @@
 import datetime
+import logging
 import re
 import time
 from typing import Dict, List, Optional
@@ -140,8 +141,9 @@ class DiscordConverter(BaseConverter):
                     str(timestamp).replace("Z", "+00:00")
                 )
                 return int(dt.timestamp())
-            except Exception:
-                pass
+            except Exception as e:
+                # 时间戳解析失败回落当前时间（软降级），debug 留痕
+                logging.getLogger(__name__).debug(f"事件时间戳解析失败(回落当前时间): {timestamp!r}: {e}")
         return int(time.time())
 
     # 除 MESSAGE_CREATE 外，消息类事件 id 需带事件名前缀：
